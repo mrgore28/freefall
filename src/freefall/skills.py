@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 from .app_notes import MAX_APP_NAME, app_key
 
@@ -51,6 +52,12 @@ class Skill:
     apps: tuple[str, ...]
     keywords: tuple[str, ...]
     lines: tuple[str, ...]  # the instructions, stripped, without blank lines; the prompt makes them plain
+
+
+@dataclass(frozen=True)
+class Skipped:
+    folder: str  # its folder in the skills folder
+    reason: str
 
 
 def _indent(line: str) -> int:
@@ -172,3 +179,84 @@ def parse_skill(text: str, folder: str) -> Skill:
         raise SkillError(f"instructions are longer than {MAX_BODY_LINES} lines")
     lines = tuple(line.strip() for line in body.splitlines() if line.strip())
     return Skill(name=name, description=description, apps=apps, keywords=keywords, lines=lines)
+
+
+def rank(skill: Skill, app: str | None, task: str) -> int | None:
+    """How specifically `skill` fits a turn in `app` (None: not known) for
+    `task`: 0 when its apps and keywords both match, 1 when its apps match (it
+    has no keywords), 2 when a keyword matches (it has no apps), None when it
+    does not apply. With both, both must match, so a skill for Mail never
+    reaches Mailspring because the task says "email". Apps compare as per-app
+    notes do; keywords are whole words or phrases, case ignored."""
+    app_hit = app is not None and app_key(app) in {app_key(a) for a in skill.apps}
+    word_hit = any(re.search(rf"(?<!\w){re.escape(k)}(?!\w)", task, re.IGNORECASE) for k in skill.keywords)
+    if skill.apps and skill.keywords:
+        return 0 if app_hit and word_hit else None
+    if skill.apps:
+        return 1 if app_hit else None
+    if skill.keywords:
+        return 2 if word_hit else None
+    return None
+
+
+class Skills:
+    def __init__(self, root: str | Path):
+        self.root = Path(root).expanduser()
+
+    @classmethod
+    def in_data_dir(cls, data_dir: str | Path) -> Skills:
+        return cls(Path(data_dir).expanduser() / DIR_NAME)
+
+    def load(self) -> tuple[list[Skill], list[Skipped]]:
+        """The skills Freefall uses, by folder name, and the folders it skips
+        with the reason. Never raises: an unreadable folder means no skills."""
+        loaded: list[Skill] = []
+        skipped: list[Skipped] = []
+        try:
+            if not self.root.is_dir():
+                return loaded, skipped
+            for folder in sorted(self.root.iterdir()):
+                if folder.name.startswith(".") or not folder.is_dir():
+                    continue
+                path = folder / SKILL_FILE
+                if not path.exists():
+                    skipped.append(Skipped(folder.name, f"no {SKILL_FILE}"))
+                    continue
+                try:
+                    with open(path, "rb") as f:
+                        data = f.read(MAX_FILE_BYTES + 1)
+                except OSError as exc:
+                    skipped.append(Skipped(folder.name, f"cannot read {SKILL_FILE}: {exc.strerror or exc}"))
+                    continue
+                if len(data) > MAX_FILE_BYTES:
+                    skipped.append(Skipped(folder.name, f"{SKILL_FILE} is larger than {MAX_FILE_BYTES // 1024} KiB"))
+                    continue
+                try:
+                    skill = parse_skill(data.decode("utf-8"), folder.name)
+                except UnicodeDecodeError:
+                    skipped.append(Skipped(folder.name, f"{SKILL_FILE} is not UTF-8 text"))
+                    continue
+                except SkillError as exc:
+                    skipped.append(Skipped(folder.name, str(exc)))
+                    continue
+                if len(loaded) >= MAX_SKILLS:
+                    skipped.append(
+                        Skipped(
+                            folder.name,
+                            f"more than {MAX_SKILLS} skills: only the first {MAX_SKILLS} by folder name are used",
+                        )
+                    )
+                    continue
+                loaded.append(skill)
+        except OSError:
+            pass  # the folder became unreadable: what was read so far
+        return loaded, skipped
+
+    def for_turn(self, app: str | None, task: str) -> list[Skill]:
+        """Up to PER_TURN skills for a turn in `app` for `task`, the most
+        specific first, then by name. Never raises."""
+        try:
+            ranked = [(r, skill.name, skill) for skill in self.load()[0] if (r := rank(skill, app, task)) is not None]
+            return [skill for _, _, skill in sorted(ranked, key=lambda x: x[:2])][:PER_TURN]
+        except Exception:  # a skill is the user's own file: it never fails the task it was written to help
+            return []

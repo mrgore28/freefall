@@ -1,11 +1,25 @@
 """Skills: longer instructions the user writes for chosen apps or tasks reach the model only on matching turns, stay
 capped, and never weaken safety."""
 
+import os
 import re
+import sys
 
 import pytest
 
-from freefall.skills import MAX_BODY_CHARS, MAX_BODY_LINES, Skill, SkillError, parse_skill
+from freefall.skills import (
+    MAX_BODY_CHARS,
+    MAX_BODY_LINES,
+    MAX_FILE_BYTES,
+    MAX_SKILLS,
+    PER_TURN,
+    Skill,
+    SkillError,
+    Skills,
+    Skipped,
+    parse_skill,
+    rank,
+)
 
 EXAMPLE = """---
 name: expense-reports
@@ -94,3 +108,153 @@ def test_bad_skills_are_refused_with_a_reason(text, folder, reason):
 def test_only_metadatas_own_fields_are_read_not_deeper_ones():
     meta = "  apps: Mail\n  extra:\n    keywords: payroll\n"
     assert parse_skill(skill_md(meta=meta), "expense-reports").keywords == ()
+
+
+# ------------------------------------------------------------------ store
+@pytest.fixture
+def skills(tmp_path):
+    return Skills.in_data_dir(tmp_path / "data")
+
+
+def put(store, name, meta="  apps: Mail\n", body="Do it.\n", **kw):
+    folder = store.root / name
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "SKILL.md").write_text(skill_md(name=name, meta=meta, body=body, **kw), encoding="utf-8")
+    return folder
+
+
+def test_store_lives_in_the_data_folder(tmp_path):
+    assert Skills.in_data_dir(tmp_path / "d").root == tmp_path / "d" / "skills"
+
+
+def test_load_returns_skills_by_folder_name_and_says_why_others_were_skipped(skills):
+    put(skills, "b-skill")
+    put(skills, "a-skill")
+    (skills.root / "c-skill").mkdir()  # no SKILL.md
+    put(skills, "d-skill", meta="  version: 1\n")  # never used
+    (skills.root / ".hidden").mkdir()
+    (skills.root / "notes.txt").write_text("x")  # ignored silently
+    loaded, skipped = skills.load()
+    assert [s.name for s in loaded] == ["a-skill", "b-skill"]
+    assert skipped == [
+        Skipped("c-skill", "no SKILL.md"),
+        Skipped("d-skill", "no metadata.apps or metadata.keywords, so it would never be used"),
+    ]
+
+
+def test_more_than_the_cap_is_skipped_by_folder_order(skills):
+    for i in range(MAX_SKILLS + 2):
+        put(skills, f"s{i:02d}")
+    loaded, skipped = skills.load()
+    assert len(loaded) == MAX_SKILLS
+    assert [s.folder for s in skipped] == [f"s{MAX_SKILLS:02d}", f"s{MAX_SKILLS + 1:02d}"]
+    assert all("more than 20 skills" in s.reason for s in skipped)
+
+
+def test_a_damaged_skills_folder_never_raises(skills):
+    assert skills.load() == ([], []) and skills.for_turn("Mail", "t") == []  # no folder yet
+    skills.root.parent.mkdir(parents=True)
+    skills.root.write_text("a file")
+    assert skills.load() == ([], []) and skills.for_turn("Mail", "t") == []  # skills is a file
+    skills.root.unlink()
+    skills.root.mkdir()
+    (skills.root / "dir-md" / "SKILL.md").mkdir(parents=True)
+    (put(skills, "big") / "SKILL.md").write_bytes(b"x" * (10 * 1024 * 1024))
+    (put(skills, "latin") / "SKILL.md").write_bytes(skill_md(name="latin").encode() + b"\xff\xfe")
+    loaded, skipped = skills.load()
+    reasons = {s.folder: s.reason for s in skipped}
+    assert loaded == [] and skills.for_turn("Mail", "anything") == []
+    assert "cannot read" in reasons["dir-md"] and "larger than 16 KiB" in reasons["big"]
+    assert "not UTF-8" in reasons["latin"]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: 0)() == 0,
+    reason="mode 0 does not stop this user reading the file",
+)
+def test_an_unreadable_skill_is_skipped_not_raised(skills):
+    locked = put(skills, "locked") / "SKILL.md"
+    locked.chmod(0)
+    try:
+        loaded, skipped = skills.load()
+        assert loaded == [] and [s.folder for s in skipped] == ["locked"]
+        assert skipped[0].reason.startswith("cannot read SKILL.md:")
+        assert skills.for_turn("Mail", "anything") == []
+    finally:
+        locked.chmod(0o600)
+
+
+def test_a_file_at_the_size_cap_still_loads(skills):
+    text = skill_md(name="at-cap")
+    comment = "#" + "p" * (MAX_FILE_BYTES - len(text.encode()) - 2) + "\n"  # makes the file exactly the cap
+    (put(skills, "at-cap") / "SKILL.md").write_text("---\n" + comment + text[4:], encoding="utf-8")
+    assert len((skills.root / "at-cap" / "SKILL.md").read_bytes()) == MAX_FILE_BYTES
+    assert [s.name for s in skills.load()[0]] == ["at-cap"]
+
+
+# ------------------------------------------------------------------ match
+def S(apps=(), keywords=(), name="s"):
+    return Skill(name=name, description="d", apps=tuple(apps), keywords=tuple(keywords), lines=("x",))
+
+
+def test_rank_follows_the_spec():
+    assert rank(S(apps=["Mail"]), "mail.app", "anything") == 1
+    assert rank(S(apps=["Mail"]), "Mailspring", "anything") is None
+    assert rank(S(keywords=["expense"]), "Notes", "File my Expense report") == 2
+    assert rank(S(keywords=["expense"]), "Notes", "expenses") is None  # whole words only
+    both = S(apps=["Mail"], keywords=["email"])
+    assert rank(both, "Mail", "draft an email") == 0
+    assert rank(both, "Mailspring", "draft an email") is None  # never reaches another app
+    assert rank(both, "Mail", "archive old threads") is None
+
+
+def test_unknown_front_app_never_matches_an_apps_condition():
+    assert rank(S(apps=["Mail"]), None, "Mail") is None
+    assert rank(S(apps=["Mail"], keywords=["email"]), None, "send the email") is None
+    assert rank(S(keywords=["email"]), None, "send the email") == 2
+
+
+def test_keywords_match_literally_as_whole_words():
+    assert rank(S(keywords=["c++"]), None, "Build the C++ target") == 2
+    assert rank(S(keywords=["c++"]), None, "build the c target") is None
+    assert rank(S(keywords=["e-mail"]), None, "an e-mail to Sam") == 2
+    assert rank(S(keywords=["Q3 report"]), None, "open the q3 report") == 2
+    assert rank(S(keywords=["(.*)"]), None, "anything") is None
+
+
+def test_for_turn_ranks_specific_first_then_by_name_and_caps(skills):
+    put(skills, "z-both", meta="  apps: Mail\n  keywords: invoice\n")
+    put(skills, "b-app", meta="  apps: Mail\n")
+    put(skills, "a-app", meta="  apps: Mail\n")
+    put(skills, "c-word", meta="  keywords: invoice\n")
+    assert [s.name for s in skills.for_turn("Mail", "pay the invoice")] == ["z-both", "a-app"]
+    assert [s.name for s in skills.for_turn("Notes", "pay the invoice")] == ["c-word"]
+    assert skills.for_turn("Notes", "hello") == []
+    assert PER_TURN == 2
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: 0)() == 0,
+    reason="mode 0 does not stop this user listing the folder",
+)
+def test_an_unlistable_skills_folder_gives_no_skills(skills):
+    put(skills, "mail-style")
+    skills.root.chmod(0)
+    try:
+        assert skills.load() == ([], []) and skills.for_turn("Mail", "t") == []
+    finally:
+        skills.root.chmod(0o700)
+
+
+def test_for_turn_never_raises_whatever_goes_wrong(skills, monkeypatch):
+    put(skills, "mail-style")
+
+    def broken(self):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(Skills, "load", broken)
+    assert skills.for_turn("Mail", "t") == []
+
+
+def test_a_skill_with_no_triggers_never_applies():
+    assert rank(S(), "Mail", "Mail") is None
