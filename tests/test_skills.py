@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import threading
 
 import pytest
 
@@ -448,3 +449,61 @@ def test_cli_config_error_without_json_is_a_plain_error(tmp_path, capsys):
     assert main(["skills", "--config", str(bad)]) == 2
     out = capsys.readouterr()
     assert out.out == "" and "must be an integer" in out.err
+
+
+# ------------------------------------------------------------ review fixes
+@pytest.mark.parametrize(
+    "meta",
+    [
+        "  apps:\n    - Mail\n    - Safari\n  keywords:\n    - email\n",  # items indented under the field
+        "  apps:\n  - Mail\n  - Safari\n  keywords:\n  - email\n",  # items at the field's own indent
+    ],
+)
+def test_metadata_lists_written_as_yaml_items_are_read(meta):
+    s = parse_skill(skill_md(meta=meta), "expense-reports")
+    assert s.apps == ("Mail", "Safari") and s.keywords == ("email",)
+    assert rank(s, "Mailspring", "draft an email") is None  # never reaches another app
+
+
+def test_an_apps_or_keywords_field_that_reads_as_empty_is_refused():
+    with pytest.raises(SkillError, match=re.escape("metadata.apps is empty")):
+        parse_skill(skill_md(meta="  apps:\n  keywords: email\n"), "expense-reports")
+    with pytest.raises(SkillError, match=re.escape("metadata.keywords is empty")):
+        parse_skill(skill_md(meta="  apps: Mail\n  keywords:\n    by-team: payroll\n"), "expense-reports")
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: 0)() == 0,
+    reason="mode 0600 does not stop this user opening the folder",
+)
+def test_one_unreadable_skill_folder_does_not_hide_the_others(skills):
+    locked = put(skills, "a-locked")
+    put(skills, "b-fine")
+    locked.chmod(0o600)  # no search permission: its SKILL.md cannot even be looked up
+    try:
+        loaded, skipped = skills.load()
+        assert [s.name for s in loaded] == ["b-fine"]
+        assert [s.folder for s in skipped] == ["a-locked"] and skipped[0].reason.startswith("cannot read SKILL.md:")
+    finally:
+        locked.chmod(0o700)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes here")
+def test_a_skill_md_that_is_a_named_pipe_is_skipped_without_blocking(skills):
+    folder = skills.root / "piped"
+    folder.mkdir(parents=True)
+    fifo = folder / "SKILL.md"
+    os.mkfifo(fifo)
+    put(skills, "z-fine")
+    result = []
+    worker = threading.Thread(target=lambda: result.append(skills.load()), daemon=True)
+    worker.start()
+    worker.join(timeout=5)
+    blocked = worker.is_alive()
+    if blocked:  # stuck opening the pipe: give it a writer so the thread ends, then fail
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        worker.join(timeout=5)
+    assert not blocked, "load() blocked on a named pipe"
+    loaded, skipped = result[0]
+    assert [s.name for s in loaded] == ["z-fine"]
+    assert skipped == [Skipped("piped", "cannot read SKILL.md: not a regular file")]

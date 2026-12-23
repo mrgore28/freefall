@@ -15,7 +15,9 @@ gate, confirmations and modes do not read them at all.
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,8 +75,19 @@ def _unquote(value: str) -> str:
 
 def _value(raw: str, head: list[str], i: int, indent: int) -> tuple[str, int]:
     """A field's value and the index of the line after it: a block value
-    (`|`, `>`) is the more indented lines that follow, joined with spaces."""
+    (`|`, `>`) is the more indented lines that follow, joined with spaces; an
+    empty value followed by `- item` lines is those items, joined with commas."""
     raw = raw.strip()
+    if not raw:
+        items, j = [], i
+        while j < len(head):
+            line = head[j].strip()
+            if line and not line.startswith("#"):
+                if not line.startswith("-") or line.startswith("---") or _indent(head[j]) < indent:
+                    break
+                items.append(line[1:].strip())
+            j += 1
+        return (", ".join(items), j) if items else ("", i)
     if raw in _BLOCK:
         parts = []
         while i < len(head) and (not head[i].strip() or _indent(head[i]) > indent):
@@ -160,6 +173,9 @@ def parse_skill(text: str, folder: str) -> Skill:
         raise SkillError(f"description is longer than {MAX_DESCRIPTION} characters")
     apps = _items(meta.get("apps", ""), app_key)
     keywords = _items(meta.get("keywords", ""), str.casefold)
+    for field, items in (("apps", apps), ("keywords", keywords)):
+        if field in meta and not items:  # written, but not in a form read here: never guess what it meant
+            raise SkillError(f"metadata.{field} is empty (write it as {field}: a, b, or as - item lines)")
     if not apps and not keywords:
         raise SkillError("no metadata.apps or metadata.keywords, so it would never be used")
     if len(apps) > MAX_APPS:
@@ -199,6 +215,32 @@ def rank(skill: Skill, app: str | None, task: str) -> int | None:
     return None
 
 
+def _read_skill(folder: Path) -> Skill | Skipped:
+    """The skill in `folder`, or why it is skipped. Opened without blocking
+    and read only if it is a regular file: a named pipe there would otherwise
+    stop the brain until something wrote to it."""
+    path = folder / SKILL_FILE
+    try:
+        # O_BINARY: Windows would otherwise turn CRLF into LF and stop at Ctrl-Z
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        return Skipped(folder.name, f"no {SKILL_FILE}")
+    except OSError as exc:
+        return Skipped(folder.name, f"cannot read {SKILL_FILE}: {exc.strerror or exc}")
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            return Skipped(folder.name, f"cannot read {SKILL_FILE}: not a regular file")
+        data = f.read(MAX_FILE_BYTES + 1)
+    if len(data) > MAX_FILE_BYTES:
+        return Skipped(folder.name, f"{SKILL_FILE} is larger than {MAX_FILE_BYTES // 1024} KiB")
+    try:
+        return parse_skill(data.decode("utf-8"), folder.name)
+    except UnicodeDecodeError:
+        return Skipped(folder.name, f"{SKILL_FILE} is not UTF-8 text")
+    except SkillError as exc:
+        return Skipped(folder.name, str(exc))
+
+
 class Skills:
     def __init__(self, root: str | Path):
         self.root = Path(root).expanduser()
@@ -209,47 +251,30 @@ class Skills:
 
     def load(self) -> tuple[list[Skill], list[Skipped]]:
         """The skills Freefall uses, by folder name, and the folders it skips
-        with the reason. Never raises: an unreadable folder means no skills."""
+        with the reason. Never raises: an unreadable folder means no skills,
+        and an unreadable skill is skipped without hiding the others."""
         loaded: list[Skill] = []
         skipped: list[Skipped] = []
         try:
             if not self.root.is_dir():
                 return loaded, skipped
-            for folder in sorted(self.root.iterdir()):
-                if folder.name.startswith(".") or not folder.is_dir():
-                    continue
-                path = folder / SKILL_FILE
-                if not path.exists():
-                    skipped.append(Skipped(folder.name, f"no {SKILL_FILE}"))
-                    continue
-                try:
-                    with open(path, "rb") as f:
-                        data = f.read(MAX_FILE_BYTES + 1)
-                except OSError as exc:
-                    skipped.append(Skipped(folder.name, f"cannot read {SKILL_FILE}: {exc.strerror or exc}"))
-                    continue
-                if len(data) > MAX_FILE_BYTES:
-                    skipped.append(Skipped(folder.name, f"{SKILL_FILE} is larger than {MAX_FILE_BYTES // 1024} KiB"))
-                    continue
-                try:
-                    skill = parse_skill(data.decode("utf-8"), folder.name)
-                except UnicodeDecodeError:
-                    skipped.append(Skipped(folder.name, f"{SKILL_FILE} is not UTF-8 text"))
-                    continue
-                except SkillError as exc:
-                    skipped.append(Skipped(folder.name, str(exc)))
-                    continue
-                if len(loaded) >= MAX_SKILLS:
-                    skipped.append(
-                        Skipped(
-                            folder.name,
-                            f"more than {MAX_SKILLS} skills: only the first {MAX_SKILLS} by folder name are used",
-                        )
-                    )
-                    continue
-                loaded.append(skill)
+            folders = sorted(self.root.iterdir())
         except OSError:
-            pass  # the folder became unreadable: what was read so far
+            return loaded, skipped  # the skills folder cannot be listed
+        for folder in folders:
+            if folder.name.startswith("."):
+                continue
+            try:
+                if not folder.is_dir():
+                    continue
+                found = _read_skill(folder)
+            except OSError as exc:  # its folder cannot be searched, for example
+                found = Skipped(folder.name, f"cannot read {SKILL_FILE}: {exc.strerror or exc}")
+            if isinstance(found, Skill) and len(loaded) >= MAX_SKILLS:
+                found = Skipped(
+                    folder.name, f"more than {MAX_SKILLS} skills: only the first {MAX_SKILLS} by folder name are used"
+                )
+            (loaded if isinstance(found, Skill) else skipped).append(found)
         return loaded, skipped
 
     def for_turn(self, app: str | None, task: str) -> list[Skill]:
