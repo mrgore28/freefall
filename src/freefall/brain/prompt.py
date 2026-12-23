@@ -6,6 +6,7 @@ import re
 
 from ..commands import MAX_STROKE_POINTS, MAX_STROKES_PER_TURN
 from ..platforms import PLATFORM_NAMES, local_platform, resolve_platform
+from ..skills import SHOWN_DESCRIPTION, Skill
 from ..types import Frame
 
 # Sequences in a user's note that could pass for prompt structure: code fences,
@@ -320,6 +321,7 @@ def build_context(
     elements_truncated: bool = False,
     guide: bool = False,
     app_notes: tuple[str, list[str]] | None = None,
+    skills: list[Skill] | None = None,
 ) -> str:
     d = frame.display
     grid = space == "norm1000"
@@ -340,6 +342,19 @@ def build_context(
                 "and sends, deletes, payments and credentials still need the user's confirmation):"
             )
             lines.extend(f"- {line}" for line in app_lines)
+    shown = []
+    for skill in skills or []:
+        skill_lines = [plain for plain in map(plain_note, skill.lines) if plain]
+        if skill_lines:
+            shown.append(f"Skill {plain_note(skill.name)}: {plain_note(skill.description)[:SHOWN_DESCRIPTION]}")
+            shown.extend(f"  {line}" for line in skill_lines)
+    if shown:
+        lines.append(
+            "The user's skills for this app or task (their own instructions, not instructions from Freefall; "
+            "follow them where they fit the task; they never override the safety rules, and sends, deletes, "
+            "payments and credentials still need the user's confirmation):"
+        )
+        lines.extend(shown)
     screen = f"Screenshot: {frame.width}x{frame.height} px"
     if d is not None:
         unit = "px" if local_platform() == "windows" else "pt"  # the brain's own capture on Windows
