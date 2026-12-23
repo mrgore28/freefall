@@ -41,6 +41,9 @@ PER_TURN = 2
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _KEY = re.compile(r"([A-Za-z][\w-]*):\s*(.*)")
 _BLOCK = frozenset({"|", ">", "|-", ">-", "|+", ">+"})
+_ITEM = re.compile(r"""\s*"[^"]*"\s*|\s*'[^']*'\s*|[^,]+""")  # one item of a comma list; a quoted one may hold commas
+_OURS = frozenset({"apps", "keywords"})
+_USED = frozenset({"name", "description"}) | _OURS
 
 
 class SkillError(ValueError):
@@ -73,11 +76,25 @@ def _unquote(value: str) -> str:
     return value
 
 
+def _uncomment(value: str) -> str:
+    """`value` without a trailing ` # comment`; a # inside a quoted item stays."""
+    quote = None
+    for n, ch in enumerate(value):
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "\"'" and (not value[:n].strip() or value[:n].rstrip().endswith(",")):
+            quote = ch
+        elif ch == "#" and (n == 0 or value[n - 1] in " \t"):
+            return value[:n].rstrip()
+    return value
+
+
 def _value(raw: str, head: list[str], i: int, indent: int) -> tuple[str, int]:
-    """A field's value and the index of the line after it: a block value
-    (`|`, `>`) is the more indented lines that follow, joined with spaces; an
-    empty value followed by `- item` lines is those items, joined with commas."""
-    raw = raw.strip()
+    """A field's value, quotes kept (a list is split before it is unquoted),
+    and the index of the line after it: a block value (`|`, `>`) is the more
+    indented lines that follow, joined with spaces; an empty value followed by
+    `- item` lines is those items, each after a newline, so an item keeps its commas."""
+    raw = _uncomment(raw.strip())
     if not raw:
         items, j = [], i
         while j < len(head):
@@ -85,9 +102,9 @@ def _value(raw: str, head: list[str], i: int, indent: int) -> tuple[str, int]:
             if line and not line.startswith("#"):
                 if not line.startswith("-") or line.startswith("---") or _indent(head[j]) < indent:
                     break
-                items.append(line[1:].strip())
+                items.append(_uncomment(line[1:].strip()))
             j += 1
-        return (", ".join(items), j) if items else ("", i)
+        return ("".join(f"\n{item}" for item in items), j) if items else ("", i)
     if raw in _BLOCK:
         parts = []
         while i < len(head) and (not head[i].strip() or _indent(head[i]) > indent):
@@ -95,7 +112,7 @@ def _value(raw: str, head: list[str], i: int, indent: int) -> tuple[str, int]:
                 parts.append(head[i].strip())
             i += 1
         return " ".join(parts), i
-    return _unquote(raw), i
+    return raw, i
 
 
 def _frontmatter(text: str) -> tuple[dict[str, str], dict[str, str], str]:
@@ -113,7 +130,8 @@ def _frontmatter(text: str) -> tuple[dict[str, str], dict[str, str], str]:
     head = lines[1:end]
     top: dict[str, str] = {}
     meta: dict[str, str] = {}
-    current = None
+    current = last = None  # the top-level key; the last field read
+    last_open = False  # that field had no value: deeper key lines are its own, nested fields
     meta_indent = None
     i = 0
     while i < len(head):
@@ -123,30 +141,51 @@ def _frontmatter(text: str) -> tuple[dict[str, str], dict[str, str], str]:
         if not stripped or stripped.startswith("#"):
             continue
         indent = _indent(line)
+        if "\t" in line[:indent]:
+            raise SkillError(f"frontmatter line {i} is indented with a tab (indent with spaces)")
+        match = _KEY.fullmatch(stripped)
         if indent == 0 and not stripped.startswith("-"):
-            match = _KEY.fullmatch(line.rstrip())
             if not match:
                 raise SkillError(f"frontmatter line {i} is not 'key: value'")
-            current = match.group(1)
+            current = last = match.group(1)
             top[current], i = _value(match.group(2), head, i, indent)
+            last_open = not top[current]
             meta_indent = None
-        elif current == "metadata" and (meta_indent is None or indent == meta_indent):
-            match = _KEY.fullmatch(stripped)
-            if match:
-                meta_indent = indent  # metadata's own fields; deeper ones are not read
-                meta[match.group(1)], i = _value(match.group(2), head, i, indent)
+        elif current == "metadata" and match and (meta_indent is None or indent == meta_indent):
+            meta_indent = indent  # metadata's own fields; deeper ones are not read
+            last = match.group(1)
+            meta[last], i = _value(match.group(2), head, i, indent)
+            last_open = not meta[last]
+        elif match and match.group(1).casefold() in _OURS and not (last_open and indent > (meta_indent or 0)):
+            # an apps line in the wrong place is refused, never dropped: the skill would reach every app
+            raise SkillError(
+                f"frontmatter line {i} is not read: write apps and keywords indented like metadata's other fields"
+            )
+        elif not match and not stripped.startswith("-") and last in _USED:
+            raise SkillError(
+                f"frontmatter line {i} continues the value above it: keep a value on its key's line, "
+                "or use | for a long description"
+            )
+    stray = [k for k in top if k.casefold() in _OURS] + [k for k in meta if k.casefold() in _OURS and k not in _OURS]
+    if stray:
+        raise SkillError(f"'{stray[0]}' is not read: write apps and keywords in lowercase under metadata:")
     return top, meta, "\n".join(lines[end + 1 :])
 
 
 def _items(raw: str, key: Callable[[str], str]) -> tuple[str, ...]:
-    """A comma-separated list ("Safari, Google Chrome", also in [ ]), without
-    empty items or repeats (compared by `key`), first spelling kept."""
-    raw = raw.strip()
-    if raw.startswith("[") and raw.endswith("]"):
-        raw = raw[1:-1]
+    """A comma-separated list ("Safari, Google Chrome", also in [ ]) or `_value`'s
+    list of items, without empty items or repeats (compared by `key`), first
+    spelling kept."""
+    if raw.startswith("\n"):
+        parts = raw.split("\n")
+    else:
+        raw = raw.strip()
+        if raw.startswith("[") and raw.endswith("]"):
+            raw = raw[1:-1]
+        parts = _ITEM.findall(raw)
     out: list[str] = []
     seen: set[str] = set()
-    for item in raw.split(","):
+    for item in parts:
         item = _unquote(item)
         k = key(item)
         if k and k not in seen:
@@ -159,14 +198,14 @@ def parse_skill(text: str, folder: str) -> Skill:
     """The skill in a SKILL.md's text, found in the folder `folder`; raises
     SkillError, saying why, for anything Freefall would not use."""
     top, meta, body = _frontmatter(text)
-    name = top.get("name", "")
+    name = _unquote(top.get("name", ""))
     if not name:
         raise SkillError("no name")
     if len(name) > MAX_NAME or not _NAME.fullmatch(name):
         raise SkillError(f"name must be lowercase letters, digits and hyphens, at most {MAX_NAME} characters")
     if name != folder:
         raise SkillError(f"name '{name}' does not match its folder '{folder}'")
-    description = " ".join(top.get("description", "").split())
+    description = " ".join(_unquote(top.get("description", "")).split())
     if not description:
         raise SkillError("no description")
     if len(description) > MAX_DESCRIPTION:
@@ -193,7 +232,17 @@ def parse_skill(text: str, folder: str) -> Skill:
         raise SkillError(f"instructions are longer than {MAX_BODY_CHARS} characters")
     if len(body.splitlines()) > MAX_BODY_LINES:
         raise SkillError(f"instructions are longer than {MAX_BODY_LINES} lines")
-    lines = tuple(line.strip() for line in body.splitlines() if line.strip())
+    numbered = [(n, " ".join(line.split())) for n, line in enumerate(body.splitlines(), 1) if line.strip()]
+    lines = tuple(line for _, line in numbered)
+    texts = [("description", description), *(("a keyword", k) for k in keywords)]
+    for where, text in texts + [(f"line {n} of the instructions", line) for n, line in numbered]:
+        hidden = next((ch for ch in text if not ch.isprintable()), None)
+        if hidden:  # it would reach the model unseen, or drive the terminal in `freefall skills`
+            raise SkillError(f"{where} has a hidden or control character (U+{ord(hidden):04X})")
+    from .brain.prompt import plain_note  # not at the top: brain.prompt imports this module
+
+    if not any(map(plain_note, lines)):  # else it would take one of the PER_TURN places and send nothing
+        raise SkillError("no instructions left once markers such as ``` and --- are removed")
     return Skill(name=name, description=description, apps=apps, keywords=keywords, lines=lines)
 
 
@@ -267,7 +316,10 @@ class Skills:
             try:
                 if not folder.is_dir():
                     continue
-                found = _read_skill(folder)
+                if folder.name.isprintable():
+                    found = _read_skill(folder)
+                else:  # its name is printed by `freefall skills check`
+                    found = Skipped(ascii(folder.name), "folder name has a hidden or control character")
             except OSError as exc:  # its folder cannot be searched, for example
                 found = Skipped(folder.name, f"cannot read {SKILL_FILE}: {exc.strerror or exc}")
             if isinstance(found, Skill) and len(loaded) >= MAX_SKILLS:

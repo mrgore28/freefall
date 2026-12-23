@@ -507,3 +507,84 @@ def test_a_skill_md_that_is_a_named_pipe_is_skipped_without_blocking(skills):
     loaded, skipped = result[0]
     assert [s.name for s in loaded] == ["z-fine"]
     assert skipped == [Skipped("piped", "cannot read SKILL.md: not a regular file")]
+
+
+# ----------------------------------------------------- second review fixes
+def refused(text, reason):
+    with pytest.raises(SkillError, match=re.escape(reason)):
+        parse_skill(text, "expense-reports")
+
+
+@pytest.mark.parametrize("bad", ["\U000e0069\U000e0067", "\x1b[2J", "\u202e", "\u200b"])
+def test_hidden_or_control_characters_are_refused_wherever_they_reach_the_model(bad):
+    hidden = "a hidden or control character"
+    refused(skill_md(description=f"Filing{bad}"), f"description has {hidden}")
+    refused(skill_md(meta=f"  keywords: pay{bad}\n"), f"a keyword has {hidden}")
+    refused(skill_md(body=f"Open the tab.\nThen{bad} pay.\n"), f"line 2 of the instructions has {hidden}")
+
+
+def test_tabs_and_unusual_spaces_in_instructions_still_load():
+    s = parse_skill(skill_md(body="\tIndented\twith tabs\n1.\u00a0Step\n"), "expense-reports")
+    assert s.lines == ("Indented with tabs", "1. Step")
+
+
+def test_a_folder_name_with_control_characters_is_reported_escaped(cli, tmp_path):
+    store = Skills.in_data_dir(tmp_path / "data")
+    (store.root / "evil\x1b]0;x\x07").mkdir(parents=True)
+    code, out, _ = cli("check")
+    assert code == 1 and "\x1b" not in out and "\\x1b" in out and "hidden or control character" in out
+
+
+TOP_LEVEL_APPS = "---\nname: expense-reports\ndescription: d\napps: Mail\nmetadata:\n  keywords: invoice\n---\nDo it.\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        (skill_md(meta="  keywords: invoice\n\tapps: Mail\n"), "line 5 is indented with a tab"),
+        (skill_md(meta="  keywords: invoice\n   apps: Mail\n"), "line 5 is not read"),
+        (skill_md(meta="    keywords: invoice\n  apps: Mail\n"), "line 5 is not read"),
+        (skill_md(meta="    extra:\n  apps: Mail\n  keywords: invoice\n"), "line 5 is not read"),
+        (skill_md(meta="  keywords: invoice\n  Apps: Mail\n"), "'Apps' is not read"),
+        (TOP_LEVEL_APPS, "'apps' is not read"),
+    ],
+)
+def test_a_misplaced_apps_line_is_refused_so_the_skill_never_reaches_every_app(text, reason):
+    refused(text, reason)
+
+
+def test_trailing_comments_are_not_part_of_the_value():
+    meta = "  apps:\n    - Mail # Apple Mail\n  keywords: expense  # trigger words\n"
+    s = parse_skill(skill_md(name="expense-reports # note", meta=meta), "expense-reports")
+    assert s.name == "expense-reports" and s.apps == ("Mail",) and s.keywords == ("expense",)
+    assert rank(s, "Mail", "file my expense report") == 0
+    s = parse_skill(skill_md(meta='  keywords: "pay # now", c#, it\'s here  # trigger words\n'), "expense-reports")
+    assert s.keywords == ("pay # now", "c#", "it's here")
+
+
+def test_quoted_list_items_are_unquoted_one_by_one():
+    s = parse_skill(skill_md(meta="  apps: \"Mail\", \"Notes\"\n  keywords: 'expense', 'travel'\n"), "expense-reports")
+    assert s.apps == ("Mail", "Notes") and s.keywords == ("expense", "travel")
+    s = parse_skill(skill_md(meta='  apps: "Foo, Inc", Mail\n'), "expense-reports")
+    assert s.apps == ("Foo, Inc", "Mail")
+    s = parse_skill(skill_md(meta='  apps:\n    - "Foo, Inc"\n    - Bar, Ltd\n'), "expense-reports")
+    assert s.apps == ("Foo, Inc", "Bar, Ltd")
+
+
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        (skill_md(description="Files an expense\n  report in Concur"), 3),
+        (skill_md(description="\n  Files an expense report"), 3),
+        (skill_md(meta="  keywords: expense, travel,\n    reimbursement\n"), 5),
+    ],
+)
+def test_a_value_continued_on_the_next_line_is_refused_not_cut(text, line):
+    refused(text, f"line {line} continues the value above it")
+
+
+def test_a_skill_with_only_markers_for_instructions_is_refused_so_it_takes_no_slot(skills):
+    refused(skill_md(body="```\n---\n"), "no instructions left once markers")
+    for name in ("a-markers", "b-real", "c-real"):
+        put(skills, name, body="```\n---\n" if name == "a-markers" else "Do it.\n")
+    assert [s.name for s in skills.for_turn("Mail", "x")] == ["b-real", "c-real"]
