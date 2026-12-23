@@ -61,6 +61,9 @@ dependencies = [
   "python-socks==3.2.2",
   # Dexter pointer lane: the dexter-server wire format is msgpack.
   "msgpack==1.2.4",
+  # Skills: SKILL.md's frontmatter is YAML (the Agent Skills format). Read with
+  # BaseLoader only, so every value stays text and no object is constructed.
+  "pyyaml==6.0.5",
   "pillow==13.0.0",
   "mss==10.2.0",
   "pyobjc-core==13.1; sys_platform == 'darwin'",

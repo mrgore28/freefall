@@ -70,7 +70,7 @@ def test_claude_style_block_description_and_unknown_list_keys_load():
 
 
 def test_crlf_bom_and_quotes_parse_like_plain():
-    md = skill_md(description='"Quoted, with comma"', meta="  keywords: 'e-mail', \"c++\"\n")
+    md = skill_md(description='"Quoted, with comma"', meta="  keywords: ['e-mail', \"c++\"]\n")
     s = parse_skill("\ufeff" + md.replace("\n", "\r\n"), "expense-reports")
     assert s.description == "Quoted, with comma" and s.keywords == ("e-mail", "c++") and s.lines == ("Do it.",)
 
@@ -107,7 +107,15 @@ def test_duplicate_apps_and_keywords_are_dropped_and_empty_items_ignored():
         (skill_md(body="\n\n"), "expense-reports", "no instructions"),
         (skill_md(body="x" * (MAX_BODY_CHARS + 1)), "expense-reports", f"longer than {MAX_BODY_CHARS} characters"),
         (skill_md(body="x\n" * (MAX_BODY_LINES + 1)), "expense-reports", f"longer than {MAX_BODY_LINES} lines"),
-        ("---\nname: x\nthis is not a key\n---\nbody\n", "x", "is not 'key: value'"),
+        ("---\nname: x\nthis is not a key\n---\nbody\n", "x", "not valid YAML at line 2: could not find expected ':'"),
+        ("---\n- a list\n---\nbody\n", "x", "frontmatter is not 'key: value' lines"),
+        (skill_md(description="[a, b]"), "expense-reports", "description must be text"),
+        (
+            "---\nname: expense-reports\ndescription: d\nmetadata: x\n---\nDo it.\n",
+            "expense-reports",
+            "metadata must be",
+        ),
+        (skill_md(meta="  apps:\n    - [Mail]\n"), "expense-reports", "metadata.apps must be a list"),
     ],
 )
 def test_bad_skills_are_refused_with_a_reason(text, folder, reason):
@@ -468,7 +476,7 @@ def test_metadata_lists_written_as_yaml_items_are_read(meta):
 def test_an_apps_or_keywords_field_that_reads_as_empty_is_refused():
     with pytest.raises(SkillError, match=re.escape("metadata.apps is empty")):
         parse_skill(skill_md(meta="  apps:\n  keywords: email\n"), "expense-reports")
-    with pytest.raises(SkillError, match=re.escape("metadata.keywords is empty")):
+    with pytest.raises(SkillError, match=re.escape("metadata.keywords must be a list")):
         parse_skill(skill_md(meta="  apps: Mail\n  keywords:\n    by-team: payroll\n"), "expense-reports")
 
 
@@ -515,12 +523,18 @@ def refused(text, reason):
         parse_skill(text, "expense-reports")
 
 
-@pytest.mark.parametrize("bad", ["\U000e0069\U000e0067", "\x1b[2J", "\u202e", "\u200b"])
+@pytest.mark.parametrize("bad", ["\U000e0069\U000e0067", "\u202e", "\u200b"])
 def test_hidden_or_control_characters_are_refused_wherever_they_reach_the_model(bad):
     hidden = "a hidden or control character"
     refused(skill_md(description=f"Filing{bad}"), f"description has {hidden}")
     refused(skill_md(meta=f"  keywords: pay{bad}\n"), f"a keyword has {hidden}")
     refused(skill_md(body=f"Open the tab.\nThen{bad} pay.\n"), f"line 2 of the instructions has {hidden}")
+
+
+def test_control_characters_and_yaml_escapes_are_refused_too():
+    refused(skill_md(description="Filing\x1b[2J"), "not valid YAML: unacceptable character #x001b")
+    refused(skill_md(description='"Filing\\u202e"'), "description has a hidden or control character (U+202E)")
+    refused(skill_md(body="Then\x1b[2J pay.\n"), "line 1 of the instructions has a hidden or control character")
 
 
 def test_tabs_and_unusual_spaces_in_instructions_still_load():
@@ -541,10 +555,10 @@ TOP_LEVEL_APPS = "---\nname: expense-reports\ndescription: d\napps: Mail\nmetada
 @pytest.mark.parametrize(
     ("text", "reason"),
     [
-        (skill_md(meta="  keywords: invoice\n\tapps: Mail\n"), "line 5 is indented with a tab"),
-        (skill_md(meta="  keywords: invoice\n   apps: Mail\n"), "line 5 is not read"),
-        (skill_md(meta="    keywords: invoice\n  apps: Mail\n"), "line 5 is not read"),
-        (skill_md(meta="    extra:\n  apps: Mail\n  keywords: invoice\n"), "line 5 is not read"),
+        (skill_md(meta="  keywords: invoice\n\tapps: Mail\n"), "not valid YAML at line 5"),
+        (skill_md(meta="  keywords: invoice\n   apps: Mail\n"), "not valid YAML at line 5"),
+        (skill_md(meta="    keywords: invoice\n  apps: Mail\n"), "not valid YAML at line 5"),
+        (skill_md(meta="    extra:\n  apps: Mail\n  keywords: invoice\n"), "not valid YAML at line 5"),
         (skill_md(meta="  keywords: invoice\n  Apps: Mail\n"), "'Apps' is not read"),
         (TOP_LEVEL_APPS, "'apps' is not read"),
     ],
@@ -558,29 +572,30 @@ def test_trailing_comments_are_not_part_of_the_value():
     s = parse_skill(skill_md(name="expense-reports # note", meta=meta), "expense-reports")
     assert s.name == "expense-reports" and s.apps == ("Mail",) and s.keywords == ("expense",)
     assert rank(s, "Mail", "file my expense report") == 0
-    s = parse_skill(skill_md(meta='  keywords: "pay # now", c#, it\'s here  # trigger words\n'), "expense-reports")
+    s = parse_skill(skill_md(meta='  keywords: ["pay # now", c#, it\'s here]  # trigger words\n'), "expense-reports")
     assert s.keywords == ("pay # now", "c#", "it's here")
 
 
 def test_quoted_list_items_are_unquoted_one_by_one():
-    s = parse_skill(skill_md(meta="  apps: \"Mail\", \"Notes\"\n  keywords: 'expense', 'travel'\n"), "expense-reports")
+    s = parse_skill(
+        skill_md(meta="  apps: [\"Mail\", \"Notes\"]\n  keywords: ['expense', 'travel']\n"), "expense-reports"
+    )
     assert s.apps == ("Mail", "Notes") and s.keywords == ("expense", "travel")
-    s = parse_skill(skill_md(meta='  apps: "Foo, Inc", Mail\n'), "expense-reports")
+    refused(skill_md(meta='  apps: "Mail", "Notes"\n'), "not valid YAML at line 4")  # refused, never guessed
+    s = parse_skill(skill_md(meta='  apps: ["Foo, Inc", Mail]\n'), "expense-reports")
     assert s.apps == ("Foo, Inc", "Mail")
     s = parse_skill(skill_md(meta='  apps:\n    - "Foo, Inc"\n    - Bar, Ltd\n'), "expense-reports")
     assert s.apps == ("Foo, Inc", "Bar, Ltd")
 
 
-@pytest.mark.parametrize(
-    ("text", "line"),
-    [
-        (skill_md(description="Files an expense\n  report in Concur"), 3),
-        (skill_md(description="\n  Files an expense report"), 3),
-        (skill_md(meta="  keywords: expense, travel,\n    reimbursement\n"), 5),
-    ],
-)
-def test_a_value_continued_on_the_next_line_is_refused_not_cut(text, line):
-    refused(text, f"line {line} continues the value above it")
+def test_a_value_continued_on_the_next_line_is_read_whole():
+    s = parse_skill(skill_md(description="Files an expense\n  report in Concur"), "expense-reports")
+    assert s.description == "Files an expense report in Concur"
+    assert parse_skill(skill_md(description="\n  Files an expense report"), "expense-reports").description == (
+        "Files an expense report"
+    )
+    s = parse_skill(skill_md(meta="  keywords: expense, travel,\n    reimbursement\n"), "expense-reports")
+    assert s.keywords == ("expense", "travel", "reimbursement")
 
 
 def test_a_skill_with_only_markers_for_instructions_is_refused_so_it_takes_no_slot(skills):

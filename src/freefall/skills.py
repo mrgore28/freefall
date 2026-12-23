@@ -2,8 +2,8 @@
 
 "How we file an expense report in Concur" is too long for a per-app note. A
 skill is a folder in the data folder, ~/.freefall/skills/<name>/SKILL.md, in
-the Agent Skills format (a name and a description in the frontmatter, then the
-instructions), so the same file can be used by other agents. Freefall reads
+the Agent Skills format (a name and a description in YAML frontmatter, then
+the instructions), so the same file can be used by other agents. Freefall reads
 two more fields under `metadata:`, where that format keeps its own: `apps`,
 the apps the skill is for, and `keywords`, words in the task. A skill reaches
 the model only on a turn whose app or task it names (`rank`), at most
@@ -22,6 +22,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+import yaml
+
 from .app_notes import MAX_APP_NAME, app_key
 
 DIR_NAME = "skills"
@@ -39,11 +41,7 @@ MAX_FILE_BYTES = 16 * 1024  # a larger SKILL.md is skipped unread
 PER_TURN = 2
 
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
-_KEY = re.compile(r"([A-Za-z][\w-]*):\s*(.*)")
-_BLOCK = frozenset({"|", ">", "|-", ">-", "|+", ">+"})
-_ITEM = re.compile(r"""\s*"[^"]*"\s*|\s*'[^']*'\s*|[^,]+""")  # one item of a comma list; a quoted one may hold commas
 _OURS = frozenset({"apps", "keywords"})
-_USED = frozenset({"name", "description"}) | _OURS
 
 
 class SkillError(ValueError):
@@ -65,61 +63,10 @@ class Skipped:
     reason: str
 
 
-def _indent(line: str) -> int:
-    return len(line) - len(line.lstrip(" \t"))
-
-
-def _unquote(value: str) -> str:
-    value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-        return value[1:-1]
-    return value
-
-
-def _uncomment(value: str) -> str:
-    """`value` without a trailing ` # comment`; a # inside a quoted item stays."""
-    quote = None
-    for n, ch in enumerate(value):
-        if quote:
-            quote = None if ch == quote else quote
-        elif ch in "\"'" and (not value[:n].strip() or value[:n].rstrip().endswith(",")):
-            quote = ch
-        elif ch == "#" and (n == 0 or value[n - 1] in " \t"):
-            return value[:n].rstrip()
-    return value
-
-
-def _value(raw: str, head: list[str], i: int, indent: int) -> tuple[str, int]:
-    """A field's value, quotes kept (a list is split before it is unquoted),
-    and the index of the line after it: a block value (`|`, `>`) is the more
-    indented lines that follow, joined with spaces; an empty value followed by
-    `- item` lines is those items, each after a newline, so an item keeps its commas."""
-    raw = _uncomment(raw.strip())
-    if not raw:
-        items, j = [], i
-        while j < len(head):
-            line = head[j].strip()
-            if line and not line.startswith("#"):
-                if not line.startswith("-") or line.startswith("---") or _indent(head[j]) < indent:
-                    break
-                items.append(_uncomment(line[1:].strip()))
-            j += 1
-        return ("".join(f"\n{item}" for item in items), j) if items else ("", i)
-    if raw in _BLOCK:
-        parts = []
-        while i < len(head) and (not head[i].strip() or _indent(head[i]) > indent):
-            if head[i].strip():
-                parts.append(head[i].strip())
-            i += 1
-        return " ".join(parts), i
-    return raw, i
-
-
-def _frontmatter(text: str) -> tuple[dict[str, str], dict[str, str], str]:
-    """(top-level fields, fields under metadata, the text after the
-    frontmatter). A strict subset of YAML, enough for skill files: `key: value`
-    lines, block values, and one level under `metadata:`. Lines under any other
-    key (allowed-tools lists, for example) are not read."""
+def _frontmatter(text: str) -> tuple[dict, str]:
+    """(the frontmatter's fields, the text after it). The frontmatter is YAML,
+    read with BaseLoader: every value is text, a list or a mapping, and
+    nothing YAML could construct (numbers, dates, objects) is made."""
     text = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     lines = text.split("\n")
     if lines[0].rstrip() != "---":
@@ -127,66 +74,32 @@ def _frontmatter(text: str) -> tuple[dict[str, str], dict[str, str], str]:
     end = next((n for n in range(1, len(lines)) if lines[n].rstrip() == "---"), None)
     if end is None:
         raise SkillError("frontmatter is not closed with ---")
-    head = lines[1:end]
-    top: dict[str, str] = {}
-    meta: dict[str, str] = {}
-    current = last = None  # the top-level key; the last field read
-    last_open = False  # that field had no value: deeper key lines are its own, nested fields
-    meta_indent = None
-    i = 0
-    while i < len(head):
-        line = head[i]
-        i += 1  # also the line's number, counted from 1 after the opening ---
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = _indent(line)
-        if "\t" in line[:indent]:
-            raise SkillError(f"frontmatter line {i} is indented with a tab (indent with spaces)")
-        match = _KEY.fullmatch(stripped)
-        if indent == 0 and not stripped.startswith("-"):
-            if not match:
-                raise SkillError(f"frontmatter line {i} is not 'key: value'")
-            current = last = match.group(1)
-            top[current], i = _value(match.group(2), head, i, indent)
-            last_open = not top[current]
-            meta_indent = None
-        elif current == "metadata" and match and (meta_indent is None or indent == meta_indent):
-            meta_indent = indent  # metadata's own fields; deeper ones are not read
-            last = match.group(1)
-            meta[last], i = _value(match.group(2), head, i, indent)
-            last_open = not meta[last]
-        elif match and match.group(1).casefold() in _OURS and not (last_open and indent > (meta_indent or 0)):
-            # an apps line in the wrong place is refused, never dropped: the skill would reach every app
-            raise SkillError(
-                f"frontmatter line {i} is not read: write apps and keywords indented like metadata's other fields"
-            )
-        elif not match and not stripped.startswith("-") and last in _USED:
-            raise SkillError(
-                f"frontmatter line {i} continues the value above it: keep a value on its key's line, "
-                "or use | for a long description"
-            )
-    stray = [k for k in top if k.casefold() in _OURS] + [k for k in meta if k.casefold() in _OURS and k not in _OURS]
-    if stray:
-        raise SkillError(f"'{stray[0]}' is not read: write apps and keywords in lowercase under metadata:")
-    return top, meta, "\n".join(lines[end + 1 :])
+    try:
+        fields = yaml.load(
+            "\n".join(lines[1:end]), Loader=yaml.BaseLoader
+        )  # not safe_load: values stay text (yes is not True)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        where = f" at line {mark.line + 1}" if mark else ""
+        why = getattr(exc, "problem", None) or str(exc).splitlines()[0]
+        raise SkillError(f"frontmatter is not valid YAML{where}: {why}") from None
+    if not isinstance(fields, dict | None):
+        raise SkillError("frontmatter is not 'key: value' lines")
+    return fields or {}, "\n".join(lines[end + 1 :])
 
 
-def _items(raw: str, key: Callable[[str], str]) -> tuple[str, ...]:
-    """A comma-separated list ("Safari, Google Chrome", also in [ ]) or `_value`'s
-    list of items, without empty items or repeats (compared by `key`), first
+def _items(meta: dict, field: str, key: Callable[[str], str]) -> tuple[str, ...]:
+    """metadata.<field>, a comma-separated string ("Safari, Google Chrome") or
+    a YAML list, without empty items or repeats (compared by `key`), first
     spelling kept."""
-    if raw.startswith("\n"):
-        parts = raw.split("\n")
-    else:
-        raw = raw.strip()
-        if raw.startswith("[") and raw.endswith("]"):
-            raw = raw[1:-1]
-        parts = _ITEM.findall(raw)
+    value = meta.get(field, "")
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise SkillError(f"metadata.{field} must be a list (write it as {field}: a, b, or as - item lines)")
     out: list[str] = []
     seen: set[str] = set()
-    for item in parts:
-        item = _unquote(item)
+    for item in map(str.strip, value):
         k = key(item)
         if k and k not in seen:
             seen.add(k)
@@ -197,21 +110,30 @@ def _items(raw: str, key: Callable[[str], str]) -> tuple[str, ...]:
 def parse_skill(text: str, folder: str) -> Skill:
     """The skill in a SKILL.md's text, found in the folder `folder`; raises
     SkillError, saying why, for anything Freefall would not use."""
-    top, meta, body = _frontmatter(text)
-    name = _unquote(top.get("name", ""))
+    fields, body = _frontmatter(text)
+    meta = fields.get("metadata") or {}
+    if not isinstance(meta, dict):
+        raise SkillError("metadata must be 'key: value' lines")
+    stray = [k for k in fields if k.casefold() in _OURS] + [k for k in meta if k.casefold() in _OURS and k not in _OURS]
+    if stray:  # refused, never dropped: a skill that lost its apps would reach every app
+        raise SkillError(f"'{stray[0]}' is not read: write apps and keywords in lowercase under metadata:")
+    for field in ("name", "description"):
+        if not isinstance(fields.get(field, ""), str):
+            raise SkillError(f"{field} must be text")
+    name = fields.get("name", "")
     if not name:
         raise SkillError("no name")
     if len(name) > MAX_NAME or not _NAME.fullmatch(name):
         raise SkillError(f"name must be lowercase letters, digits and hyphens, at most {MAX_NAME} characters")
     if name != folder:
         raise SkillError(f"name '{name}' does not match its folder '{folder}'")
-    description = " ".join(_unquote(top.get("description", "")).split())
+    description = " ".join(fields.get("description", "").split())
     if not description:
         raise SkillError("no description")
     if len(description) > MAX_DESCRIPTION:
         raise SkillError(f"description is longer than {MAX_DESCRIPTION} characters")
-    apps = _items(meta.get("apps", ""), app_key)
-    keywords = _items(meta.get("keywords", ""), str.casefold)
+    apps = _items(meta, "apps", app_key)
+    keywords = _items(meta, "keywords", str.casefold)
     for field, items in (("apps", apps), ("keywords", keywords)):
         if field in meta and not items:  # written, but not in a form read here: never guess what it meant
             raise SkillError(f"metadata.{field} is empty (write it as {field}: a, b, or as - item lines)")
