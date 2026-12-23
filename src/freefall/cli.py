@@ -1598,6 +1598,16 @@ def build_parser() -> argparse.ArgumentParser:
     nr.add_argument("app")
     nsub.add_parser("clear", help="forget all notes for all apps")
     notes.set_defaults(func=cmd_notes)
+
+    skills = sub.add_parser(
+        "skills", help="skills: longer instructions the model follows in the apps or tasks they name"
+    )
+    skills.add_argument("--config", help="TOML config path")
+    skills.add_argument("--json", action="store_true", help="one JSON object (for scripts and a future app view)")
+    ssub = skills.add_subparsers(dest="skills_cmd")
+    ssub.add_parser("list", help="show the skills and what makes each one apply (the default)")
+    ssub.add_parser("check", help="say why any skill is skipped; exit 1 if one is")
+    skills.set_defaults(func=cmd_skills)
     return p
 
 
@@ -1699,6 +1709,61 @@ def _notes_json(args, cfg, store) -> int:
         out.update(ok=False, error=out["error"] or str(exc))
     print(json.dumps(out, ensure_ascii=True))
     return 0 if out["ok"] else 1
+
+
+def cmd_skills(args) -> int:
+    from .skills import MAX_SKILLS, PER_TURN, Skills
+
+    try:
+        cfg = _config_from_args(args)
+    except ConfigError as exc:
+        if not getattr(args, "json", False):
+            raise
+        message = f"The brain's config file has an error, so skills cannot be read until it is fixed: {exc}"
+        print(json.dumps({"ok": False, "error": message, "enabled": True, "dir": None, "skills": [], "skipped": []}))
+        return 2
+    store = Skills.in_data_dir(cfg.data_dir)
+    loaded, skipped = store.load()
+    if getattr(args, "json", False):
+        out = {
+            "ok": not skipped,
+            "error": None,
+            "enabled": bool(cfg.skills),
+            "dir": str(store.root),
+            "skills": [
+                {
+                    "name": s.name,
+                    "description": s.description,
+                    "apps": list(s.apps),
+                    "keywords": list(s.keywords),
+                    "lines": len(s.lines),
+                }
+                for s in loaded
+            ],
+            "skipped": [{"folder": s.folder, "reason": s.reason} for s in skipped],
+        }
+        print(json.dumps(out, ensure_ascii=True))
+        return 0 if out["ok"] else 1
+    if args.skills_cmd == "check":
+        if not loaded and not skipped:
+            print(f"no skills in {store.root}")
+        for s in loaded:
+            print(f"ok    {s.name}")
+        for s in skipped:
+            print(f"skip  {s.folder}: {s.reason}")
+        return 1 if skipped else 0
+    if not loaded and not skipped:
+        print(f"no skills yet: put one in {store.root}/<name>/SKILL.md (README: Skills)")
+    for s in loaded:
+        print(f"{s.name}: {s.description}")
+        print(f"  apps: {', '.join(s.apps) or '-'}; keywords: {', '.join(s.keywords) or '-'}")
+    if loaded or skipped:
+        print(f"({len(loaded)} of {MAX_SKILLS} skills, up to {PER_TURN} per request; stored in {store.root})")
+    if skipped:
+        print(f"{len(skipped)} skipped: freefall skills check says why")
+    if not cfg.skills:
+        print("note: skills is off in the config, so these are not sent to the model")
+    return 0
 
 
 def serve_notes(cfg: Config) -> list[str]:

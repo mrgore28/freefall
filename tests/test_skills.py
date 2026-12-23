@@ -10,6 +10,7 @@ import sys
 import pytest
 
 from freefall.brain.prompt import build_context
+from freefall.cli import main
 from freefall.config import Config, load_config
 from freefall.server.session import Session
 from freefall.skills import (
@@ -371,3 +372,79 @@ def test_a_cloned_repos_config_cannot_turn_skills_back_on(monkeypatch, tmp_path,
     monkeypatch.chdir(tmp_path)
     (tmp_path / "freefall.toml").write_text("skills = true\n", encoding="utf-8")
     assert load_config().skills is False and "skills" in capsys.readouterr().err
+
+
+# -------------------------------------------------------------------- CLI
+@pytest.fixture
+def cli(tmp_path, capsys):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(f"data_dir = '{tmp_path / 'data'}'\n", encoding="utf-8")
+
+    def run(*argv, extra=""):
+        if extra:
+            cfg.write_text(cfg.read_text() + extra, encoding="utf-8")
+        code = main(["skills", "--config", str(cfg), *argv])
+        out = capsys.readouterr()
+        return code, out.out, out.err
+
+    return run
+
+
+def test_cli_lists_skills_with_their_triggers(cli, tmp_path):
+    store = Skills.in_data_dir(tmp_path / "data")
+    code, out, _ = cli()
+    assert code == 0 and out.startswith("no skills yet:") and str(store.root) in out
+    put(store, "mail-style", meta="  apps: Mail\n  keywords: reply\n")
+    put(store, "broken", meta="  version: 1\n")
+    code, out, _ = cli("list")
+    assert code == 0 and "mail-style: Filing an expense report\n  apps: Mail; keywords: reply\n" in out
+    assert "(1 of 20 skills, up to 2 per request;" in out and "1 skipped: freefall skills check says why" in out
+    code, out, _ = cli(extra="skills = false\n")
+    assert "skills is off in the config" in out
+
+
+def test_cli_check_says_why_and_fails_when_any_is_skipped(cli, tmp_path):
+    store = Skills.in_data_dir(tmp_path / "data")
+    put(store, "mail-style")
+    assert cli("check") == (0, "ok    mail-style\n", "")
+    put(store, "broken", meta="  version: 1\n")
+    code, out, _ = cli("check")
+    assert code == 1 and "skip  broken: no metadata.apps or metadata.keywords" in out
+
+
+def test_cli_json_is_one_ascii_object(cli, tmp_path):
+    store = Skills.in_data_dir(tmp_path / "data")
+    put(store, "mail-style", meta="  apps: Courrier\u00e9\n")
+    code, out, _ = cli("--json")
+    data = json.loads(out)
+    assert code == 0 and out.isascii() and data["ok"] is True and data["enabled"] is True
+    assert data["dir"] == str(store.root) and data["skipped"] == []
+    assert data["skills"] == [
+        {
+            "name": "mail-style",
+            "description": "Filing an expense report",
+            "apps": ["Courrier\u00e9"],
+            "keywords": [],
+            "lines": 1,
+        }
+    ]
+
+
+def test_cli_json_reports_a_config_error_instead_of_crashing(tmp_path, capsys):
+    bad = tmp_path / "bad.toml"
+    bad.write_text("max_turns = 'x'\n", encoding="utf-8")
+    assert main(["skills", "--config", str(bad), "--json"]) == 2
+    data = json.loads(capsys.readouterr().out)
+    assert data["ok"] is False and "config" in data["error"]
+
+
+def test_cli_check_with_no_skills_says_where_it_looked(cli, tmp_path):
+    assert cli("check") == (0, f"no skills in {tmp_path / 'data' / 'skills'}\n", "")
+
+
+def test_cli_config_error_without_json_is_a_plain_error(tmp_path, capsys):
+    bad = tmp_path / "bad.toml"
+    bad.write_text("max_turns = 'x'\n", encoding="utf-8")
+    assert main(["skills", "--config", str(bad)]) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and "must be an integer" in out.err
