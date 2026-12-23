@@ -83,6 +83,8 @@ def _frontmatter(text: str) -> tuple[dict, str]:
         where = f" at line {mark.line + 1}" if mark else ""
         why = getattr(exc, "problem", None) or str(exc).splitlines()[0]
         raise SkillError(f"frontmatter is not valid YAML{where}: {why}") from None
+    except RecursionError:  # PyYAML recurses once per level; else one file would stop every skill
+        raise SkillError("frontmatter is nested too deeply") from None
     if not isinstance(fields, dict | None):
         raise SkillError("frontmatter is not 'key: value' lines")
     return fields or {}, "\n".join(lines[end + 1 :])

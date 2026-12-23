@@ -603,3 +603,14 @@ def test_a_skill_with_only_markers_for_instructions_is_refused_so_it_takes_no_sl
     for name in ("a-markers", "b-real", "c-real"):
         put(skills, name, body="```\n---\n" if name == "a-markers" else "Do it.\n")
     assert [s.name for s in skills.for_turn("Mail", "x")] == ["b-real", "c-real"]
+
+
+def test_a_deeply_nested_frontmatter_skips_that_skill_only(skills):
+    put(skills, "a-good")
+    deep = skills.root / "b-deep"
+    deep.mkdir(parents=True)
+    (deep / "SKILL.md").write_text("---\nx: " + "[" * 5000 + "\n---\nDo it.\n", encoding="utf-8")
+    loaded, skipped = skills.load()  # PyYAML recurses per level: this must not escape as RecursionError
+    assert [s.name for s in loaded] == ["a-good"]
+    assert skipped == [Skipped("b-deep", "frontmatter is nested too deeply")]
+    assert [s.name for s in skills.for_turn("Mail", "x")] == ["a-good"]
