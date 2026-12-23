@@ -1,6 +1,8 @@
 """Skills: longer instructions the user writes for chosen apps or tasks reach the model only on matching turns, stay
 capped, and never weaken safety."""
 
+import asyncio
+import json
 import os
 import re
 import sys
@@ -8,6 +10,8 @@ import sys
 import pytest
 
 from freefall.brain.prompt import build_context
+from freefall.config import Config, load_config
+from freefall.server.session import Session
 from freefall.skills import (
     MAX_BODY_CHARS,
     MAX_BODY_LINES,
@@ -22,6 +26,8 @@ from freefall.skills import (
     rank,
 )
 from freefall.types import Frame
+
+from test_brain import make
 
 EXAMPLE = """---
 name: expense-reports
@@ -312,3 +318,56 @@ def test_skill_text_cannot_pass_for_prompt_structure_and_long_descriptions_are_c
 
 def test_a_skill_that_is_only_markers_adds_nothing():
     assert HEAD not in ctx([Skill(name="x", description="d", apps=("A",), keywords=(), lines=("```", "-----"))])
+
+
+# ------------------------------------------------------------------ brain
+def test_the_model_sees_a_skill_only_on_matching_turns_and_never_in_the_run_log(skills):
+    put(skills, "mail-style", meta="  apps: Mail\n", body="Sign as Sam.\n")
+    fronts = ["Mail", "Notes"]
+    brain, provider, _, _ = make(["click 5 5\n", 'done "ok"\n'])
+    brain.skills = skills
+    brain.frontmost_app = lambda: fronts.pop(0) if len(fronts) > 1 else fronts[0]
+    logged = []
+    brain._log = lambda type_, **fields: logged.append((type_, fields))
+    assert asyncio.run(brain.run("reply to Anna")).status == "done"
+    first, second = (c["messages"][1].content for c in provider.calls)
+    assert "Sign as Sam." in first and "Sign as Sam." not in second and HEAD not in second
+    assert logged and all("Sign as Sam." not in json.dumps(f, default=str) for _, f in logged)
+
+
+def test_keyword_skills_follow_the_task_text(skills):
+    put(skills, "invoices", meta="  keywords: invoice\n", body="Use the blue folder.\n")
+    brain, provider, _, _ = make('done "ok"\n')
+    brain.skills = skills
+    asyncio.run(brain.run("file the invoice"))
+    brain2, provider2, _, _ = make('done "ok"\n')
+    brain2.skills = skills
+    asyncio.run(brain2.run("file the receipt"))
+    assert "Use the blue folder." in provider.calls[0]["messages"][1].content
+    assert HEAD not in provider2.calls[0]["messages"][1].content
+
+
+# ---------------------------------------------------------------- session
+def sess(tmp_path, **cfg):
+    return Session(Config(provider="fake:demo", decider="fake", data_dir=str(tmp_path / "data"), **cfg))
+
+
+def test_session_builds_the_store_from_the_data_folder_and_the_config_can_turn_it_off(tmp_path):
+    for kw, expected in (({}, tmp_path / "data" / "skills"), ({"skills": False}, None)):
+        s = sess(tmp_path, **kw)
+        try:
+            b = s.brain()
+            assert (b.skills.root if b.skills else None) == expected
+        finally:
+            s.tasks.close()
+
+
+def test_a_cloned_repos_config_cannot_turn_skills_back_on(monkeypatch, tmp_path, capsys):
+    import freefall.config as config
+
+    user = tmp_path / "user.toml"
+    user.write_text("skills = false\n", encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_PATHS", [user, config.CWD_CONFIG])
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "freefall.toml").write_text("skills = true\n", encoding="utf-8")
+    assert load_config().skills is False and "skills" in capsys.readouterr().err
