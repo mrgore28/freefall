@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -427,6 +428,13 @@ def test_cli_check_says_why_and_fails_when_any_is_skipped(cli, tmp_path):
     put(store, "broken", meta="  version: 1\n")
     code, out, _ = cli("check")
     assert code == 1 and "skip  broken: no metadata.apps or metadata.keywords" in out
+
+
+def test_the_readme_has_the_section_the_cli_names(cli):
+    _, out, _ = cli()
+    section = re.search(r"\(README: ([^)]+)\)", out).group(1)
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    assert f"\n### {section}\n" in readme
 
 
 def test_check_takes_json_and_config_after_the_command(cli, tmp_path, capsys):

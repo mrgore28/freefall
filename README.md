@@ -236,6 +236,8 @@ freefall notes                                                         # list th
 freefall notes remove Mail                                             # or: freefall notes clear
 ```
 
+### Skills
+
 Skills are longer instructions for some apps or kinds of task, such as how you file an expense report. Each is a folder in `~/.freefall/skills/` with a `SKILL.md` in the Agent Skills format, so the same file works in other agents: a `name` that matches the folder (lowercase letters, digits and hyphens), a `description`, then the instructions. Freefall reads two more fields under `metadata:`.
 - A skill with only `apps` applies while one of them is the target app or in front.
 - One with only `keywords` applies when the task contains one of them as a whole word.
