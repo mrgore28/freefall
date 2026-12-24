@@ -236,6 +236,31 @@ freefall notes                                                         # list th
 freefall notes remove Mail                                             # or: freefall notes clear
 ```
 
+### Skills
+
+Skills are longer instructions for some apps or kinds of task, such as how you file an expense report. Each is a folder in `~/.freefall/skills/` with a `SKILL.md` in the Agent Skills format, so the same file works in other agents: a `name` that matches the folder (lowercase letters, digits and hyphens), a `description`, then the instructions. Freefall reads two more fields under `metadata:`.
+- A skill with only `apps` applies while one of them is the target app or in front.
+- One with only `keywords` applies when the task contains one of them as a whole word.
+- One with both needs both, so a skill for Mail never reaches another app.
+
+Up to 2 are sent with a request, the most specific first. They never turn confirmations off and never go into run logs. Limits: 20 skills, instructions up to 1,500 characters and 40 lines (blank lines not counted), 10 apps and 10 keywords each, `SKILL.md` up to 16 KiB. A skill that breaks a rule is skipped, and `freefall skills check` says why. Like per-app notes, skills are sent by the brain the app, `freefall serve` and `freefall mcp` use; `freefall run` sends neither. Set `skills = false` in the config to never send them.
+
+```markdown
+---
+name: expense-reports
+description: Filing an expense report in Concur
+metadata:
+  apps: Safari, Google Chrome
+  keywords: expense, expenses, reimbursement
+---
+Open the Concur tab, not a new window. Expense type is always "Travel - Other".
+```
+
+```bash
+freefall skills                                                        # list them and what makes each apply
+freefall skills check                                                  # why any skill is skipped
+```
+
 ## Live mode (preview)
 
 Live mode keeps one realtime multimodal model connected: it hears you continuously, sees the screen as it changes (about one frame per second while you talk, fewer when idle) and acts through tool calls while you are still speaking. It is separate from the `--live` flag, which only turns off dry-run.
