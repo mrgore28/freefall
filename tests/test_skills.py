@@ -123,6 +123,14 @@ def test_bad_skills_are_refused_with_a_reason(text, folder, reason):
         parse_skill(text, folder)
 
 
+def test_blank_lines_do_not_count_toward_the_line_limit():
+    # Only non-blank lines reach the model, so only they count: 40 steps with a blank line between each load.
+    steps = [f"Step {n}." for n in range(1, MAX_BODY_LINES + 2)]
+    spaced = parse_skill(skill_md(body="\n\n".join(steps[:MAX_BODY_LINES])), "expense-reports")
+    assert len(spaced.lines) == MAX_BODY_LINES
+    refused(skill_md(body="\n\n".join(steps)), f"longer than {MAX_BODY_LINES} lines")
+
+
 def test_only_metadatas_own_fields_are_read_not_deeper_ones():
     meta = "  apps: Mail\n  extra:\n    keywords: payroll\n"
     assert parse_skill(skill_md(meta=meta), "expense-reports").keywords == ()

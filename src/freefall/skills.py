@@ -154,9 +154,9 @@ def parse_skill(text: str, folder: str) -> Skill:
         raise SkillError("no instructions after the frontmatter")
     if len(body) > MAX_BODY_CHARS:
         raise SkillError(f"instructions are longer than {MAX_BODY_CHARS} characters")
-    if len(body.splitlines()) > MAX_BODY_LINES:
-        raise SkillError(f"instructions are longer than {MAX_BODY_LINES} lines")
     numbered = [(n, " ".join(line.split())) for n, line in enumerate(body.splitlines(), 1) if line.strip()]
+    if len(numbered) > MAX_BODY_LINES:  # blank lines never reach the model, so they do not count
+        raise SkillError(f"instructions are longer than {MAX_BODY_LINES} lines")
     lines = tuple(line for _, line in numbered)
     texts = [("description", description), *(("a keyword", k) for k in keywords)]
     for where, text in texts + [(f"line {n} of the instructions", line) for n, line in numbered]:

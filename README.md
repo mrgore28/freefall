@@ -241,7 +241,7 @@ Skills are longer instructions for some apps or kinds of task, such as how you f
 - One with only `keywords` applies when the task contains one of them as a whole word.
 - One with both needs both, so a skill for Mail never reaches another app.
 
-Up to 2 are sent with a request, the most specific first. They never turn confirmations off and never go into run logs. Limits: 20 skills, instructions up to 1,500 characters and 40 lines, 10 apps and 10 keywords each, `SKILL.md` up to 16 KiB. A skill that breaks a rule is skipped, and `freefall skills check` says why. Like per-app notes, skills are sent by the brain the app, `freefall serve` and `freefall mcp` use; `freefall run` sends neither. Set `skills = false` in the config to never send them.
+Up to 2 are sent with a request, the most specific first. They never turn confirmations off and never go into run logs. Limits: 20 skills, instructions up to 1,500 characters and 40 lines (blank lines not counted), 10 apps and 10 keywords each, `SKILL.md` up to 16 KiB. A skill that breaks a rule is skipped, and `freefall skills check` says why. Like per-app notes, skills are sent by the brain the app, `freefall serve` and `freefall mcp` use; `freefall run` sends neither. Set `skills = false` in the config to never send them.
 
 ```markdown
 ---
