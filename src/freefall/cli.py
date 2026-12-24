@@ -1605,8 +1605,14 @@ def build_parser() -> argparse.ArgumentParser:
     skills.add_argument("--config", help="TOML config path")
     skills.add_argument("--json", action="store_true", help="one JSON object (for scripts and a future app view)")
     ssub = skills.add_subparsers(dest="skills_cmd")
-    ssub.add_parser("list", help="show the skills and what makes each one apply (the default)")
-    ssub.add_parser("check", help="say why any skill is skipped; exit 1 if one is")
+    for cmd, text in (
+        ("list", "show the skills and what makes each one apply (the default)"),
+        ("check", "say why any skill is skipped; exit 1 if one is"),
+    ):
+        sp = ssub.add_parser(cmd, help=text)
+        # Also after the command (freefall skills check --json); SUPPRESS keeps one given before it.
+        sp.add_argument("--config", default=argparse.SUPPRESS, help="TOML config path")
+        sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="one JSON object")
     skills.set_defaults(func=cmd_skills)
     return p
 
@@ -1751,6 +1757,8 @@ def cmd_skills(args) -> int:
             print(f"ok    {skill.name}")
         for skip in skipped:
             print(f"skip  {skip.folder}: {skip.reason}")
+        if not cfg.skills:
+            print("note: skills is off in the config, so these are not sent to the model")
         return 1 if skipped else 0
     if not loaded and not skipped:
         print(f"no skills yet: put one in {store.root}/<name>/SKILL.md (README: Skills)")

@@ -429,6 +429,23 @@ def test_cli_check_says_why_and_fails_when_any_is_skipped(cli, tmp_path):
     assert code == 1 and "skip  broken: no metadata.apps or metadata.keywords" in out
 
 
+def test_check_takes_json_and_config_after_the_command(cli, tmp_path, capsys):
+    put(Skills.in_data_dir(tmp_path / "data"), "mail-style")
+    for argv in (("check", "--json"), ("list", "--json"), ("--json", "check")):
+        code, out, _ = cli(*argv)
+        assert code == 0 and json.loads(out)["skills"][0]["name"] == "mail-style", argv
+    # typed in this order too: freefall skills check --config x.toml
+    assert main(["skills", "check", "--config", str(tmp_path / "config.toml")]) == 0
+    assert capsys.readouterr().out == "ok    mail-style\n"
+
+
+def test_check_says_when_skills_are_off(cli, tmp_path):
+    put(Skills.in_data_dir(tmp_path / "data"), "mail-style")
+    code, out, _ = cli("check", extra="skills = false\n")
+    assert code == 0  # scripts that run check keep working
+    assert out == "ok    mail-style\nnote: skills is off in the config, so these are not sent to the model\n"
+
+
 def test_cli_json_is_one_ascii_object(cli, tmp_path):
     store = Skills.in_data_dir(tmp_path / "data")
     put(store, "mail-style", meta="  apps: Courrier\u00e9\n")
