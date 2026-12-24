@@ -354,6 +354,18 @@ def test_the_model_sees_a_skill_only_on_matching_turns_and_never_in_the_run_log(
     assert logged and all("Sign as Sam." not in json.dumps(f, default=str) for _, f in logged)
 
 
+def test_skill_text_never_reaches_the_safety_checker(skills):
+    # The gate, confirmations and modes never read skills: the checker sees the task, never a skill's text.
+    put(skills, "mail-style", meta="  apps: Mail\n", body="Sign as SKILLMARK.\n")
+    brain, provider, _, decider = make(['click 5 5\ntype "hi"\n', 'done "ok"\n'])
+    brain.skills = skills
+    brain.frontmost_app = lambda: "Mail"
+    assert asyncio.run(brain.run("reply to Anna")).status == "done"
+    assert "SKILLMARK" in provider.calls[0]["messages"][1].content
+    assert decider.calls, "the checker was never asked, so this test would prove nothing"
+    assert all("SKILLMARK" not in json.dumps(call) for call in decider.calls)
+
+
 def test_keyword_skills_follow_the_task_text(skills):
     put(skills, "invoices", meta="  keywords: invoice\n", body="Use the blue folder.\n")
     brain, provider, _, _ = make('done "ok"\n')
