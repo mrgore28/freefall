@@ -250,7 +250,10 @@ class Skills:
                 found = Skipped(
                     folder.name, f"more than {MAX_SKILLS} skills: only the first {MAX_SKILLS} by folder name are used"
                 )
-            (loaded if isinstance(found, Skill) else skipped).append(found)
+            if isinstance(found, Skill):
+                loaded.append(found)
+            else:
+                skipped.append(found)
         return loaded, skipped
 
     def for_turn(self, app: str | None, task: str) -> list[Skill]:

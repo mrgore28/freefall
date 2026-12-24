@@ -1747,10 +1747,10 @@ def cmd_skills(args) -> int:
     if args.skills_cmd == "check":
         if not loaded and not skipped:
             print(f"no skills in {store.root}")
-        for s in loaded:
-            print(f"ok    {s.name}")
-        for s in skipped:
-            print(f"skip  {s.folder}: {s.reason}")
+        for skill in loaded:
+            print(f"ok    {skill.name}")
+        for skip in skipped:
+            print(f"skip  {skip.folder}: {skip.reason}")
         return 1 if skipped else 0
     if not loaded and not skipped:
         print(f"no skills yet: put one in {store.root}/<name>/SKILL.md (README: Skills)")
